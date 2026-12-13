@@ -17,7 +17,7 @@
  * threshold and allowlists.
  */
 
-const crypto = require('crypto');
+const { sha256Hex, utf8Length } = require('./sha256');
 const { parse, sourceOffset, lineStarts, position } = require('./json-locate');
 const { isPlaceholder } = require('./placeholders');
 const { mask, maskUrl, maskEmail } = require('./mask');
@@ -115,7 +115,7 @@ function entropy(s) {
   if (!s) return 0;
   const counts = new Map();
   for (const ch of s) counts.set(ch, (counts.get(ch) || 0) + 1);
-  const inv = 1 / Buffer.byteLength(s, 'utf8');
+  const inv = 1 / utf8Length(s);
   let e = 0;
   for (const c of counts.values()) {
     const f = c * inv;
@@ -692,7 +692,7 @@ function finish(state, format) {
         end,
       },
       masked: maskFor(c),
-      fingerprint: crypto.createHash('sha256').update(`${rule}\n${anchor}\n${n}`).digest('hex'),
+      fingerprint: sha256Hex(`${rule}\n${anchor}\n${n}`),
     };
     Object.defineProperty(finding, 'secret', { value: c.secret, enumerable: false });
     return finding;

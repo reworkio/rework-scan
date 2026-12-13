@@ -13,7 +13,7 @@
 const { spawnSync } = require('child_process');
 const path = require('path');
 
-const MIN_TESTS = 89;
+const MIN_TESTS = 92;
 
 const r = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
   cwd: path.join(__dirname, '..'),
