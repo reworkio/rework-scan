@@ -1,0 +1,37 @@
+name: 'rework-scan'
+description: 'Find API keys and other secrets in n8n, Make and Zapier workflow exports and any JSON file.'
+author: 'REWORK Digital'
+
+branding:
+  icon: 'shield'
+  color: 'purple'
+
+inputs:
+  path:
+    description: 'Files or folders to scan, one per line, relative to the workspace. Folders are searched for .json files.'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Fail the step when findings reach this level: secret, review or never.'
+    required: false
+    default: 'secret'
+  sarif-file:
+    description: 'Write a SARIF report to this path for code scanning. Leave empty to write none.'
+    required: false
+    default: ''
+  review:
+    description: 'Report items to review, such as credential names and emails, as well as secrets: true or false.'
+    required: false
+    default: 'true'
+
+outputs:
+  secrets:
+    description: 'How many secrets were found.'
+  review:
+    description: 'How many items to review were found.'
+  sarif-file:
+    description: 'Path of the SARIF report, relative to the workspace. Empty when none was written.'
+
+runs:
+  using: 'node24'
+  main: 'src/action.js'

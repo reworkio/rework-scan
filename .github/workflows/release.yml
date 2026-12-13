@@ -1,0 +1,180 @@
+name: Release
+
+# How a version of @reworkio/rework-scan reaches users. Publishing a GitHub
+# Release in this repository starts this workflow; nothing else does.
+#
+#   stage-npm       checks the release against package.json, runs the tests,
+#                   and STAGES that version on npm. A staged version cannot be
+#                   installed: it waits on npmjs.com until a maintainer
+#                   approves it there, with two-factor authentication.
+#   move-major-tag  points the floating major tag (v0, v1, ...) at the
+#                   release, for workflows that run the Action by major tag.
+#
+# No npm token is stored anywhere. npm trusts this workflow through trusted
+# publishing (OpenID Connect): GitHub gives the job a short-lived identity
+# token naming this repository and this workflow file, and npm accepts it
+# because the package's trusted-publisher setting names the same two. That
+# setting names this file by its filename, release.yml, so renaming or moving
+# this file breaks publishing until the setting on npmjs.com is changed to
+# match.
+on:
+  release:
+    types: [published]
+
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
+
+jobs:
+  stage-npm:
+    name: Stage the version on npm
+    # GitHub-hosted: npm trusted publishing needs a GitHub-hosted runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The identity token that trusted publishing exchanges for a publish
+      # credential, and that --provenance signs with.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Nothing in this job pushes, so the checkout token is not left in
+          # .git/config while the tests run.
+          persist-credentials: false
+
+      # An exact Node release, so the npm that stages the package is known:
+      # Node 24.24.0 ships with npm 11.21.3. registry-url points npm at the
+      # public registry, as npm's own trusted-publishing example does.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.24.0'
+          registry-url: 'https://registry.npmjs.org'
+          # No dependencies, so nothing to cache, and a publishing job should
+          # not restore files that an earlier run saved.
+          package-manager-cache: false
+
+      # npm publishes whatever version package.json holds, whatever the
+      # release is called. A release tagged v0.3.0 that staged 0.2.0 would
+      # describe a version npm does not have.
+      - name: The release tag is v plus the version in package.json
+        id: pkg
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          name="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::This release is tagged '$TAG', but package.json has version $version. Publish the release as v$version, or change the version in package.json first."
+            exit 1
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Staged publishing needs npm 11.15.0 or newer. The Node release above
+      # brings a newer one; this stops the run with a plain sentence if that
+      # pin is ever lowered to a Node whose npm is older.
+      - name: npm is 11.15.0 or newer
+        run: |
+          set -euo pipefail
+          have="$(npm --version)"
+          if ! node -e '
+            const want = [11, 15, 0];
+            const [core, pre] = process.argv[1].split("-");
+            const have = core.split(".").map(Number);
+            if (have.length !== 3 || !have.every(Number.isInteger)) process.exit(1);
+            for (let i = 0; i < 3; i++) {
+              if (have[i] !== want[i]) process.exit(have[i] > want[i] ? 0 : 1);
+            }
+            process.exit(pre === undefined ? 0 : 1);
+          ' "$have"; then
+            echo "::error::npm $have cannot stage a publish. Staged publishing needs npm 11.15.0 or newer."
+            exit 1
+          fi
+          echo "npm $have"
+
+      - name: Tests
+        run: npm test
+
+      # npm never publishes the same version twice, so running this workflow
+      # again for a version npm already has is not an error.
+      - name: Skip a version npm already has
+        id: registry
+        env:
+          NAME: ${{ steps.pkg.outputs.name }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          found="$(npm view "$NAME@$VERSION" version 2>/dev/null || true)"
+          if [ "$found" = "$VERSION" ]; then
+            echo "::notice::$NAME@$VERSION is already on npm. Nothing to stage."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # --provenance publishes a signed record of where the package was built
+      # (this repository, this workflow, the commit), which npmjs.com shows on
+      # the package page. npm requires a dist-tag for a prerelease such as
+      # 1.2.0-rc.1: it goes out as `next`, so a plain `npm install` keeps
+      # getting the latest release.
+      - name: Stage the version on npm
+        if: steps.registry.outputs.published != 'true'
+        env:
+          NAME: ${{ steps.pkg.outputs.name }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The prerelease part starts at the first "-", once any build
+          # metadata ("+...", which may itself contain "-") is set aside.
+          case "${VERSION%%+*}" in
+            *-*) npm stage publish . --provenance --access public --tag next ;;
+            *)   npm stage publish . --provenance --access public ;;
+          esac
+          {
+            echo "### $NAME@$VERSION is staged on npm"
+            echo ""
+            echo "It cannot be installed yet. A maintainer approves it on"
+            echo "npmjs.com, in the package's Staged Packages tab, or with"
+            echo "\`npm stage approve <stage-id>\`. Either way needs two-factor"
+            echo "authentication."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Workflows that run the Action pin a floating major tag, so that tag has to
+  # move to every release. Moving it here is what makes a published fix reach
+  # those workflows: a release whose major tag stayed behind ships to nobody,
+  # while its notes say otherwise.
+  #
+  # It moves only after the npm version was staged, so a release that failed
+  # its checks (a tag that does not match package.json, say) moves nothing,
+  # and never for a prerelease, which would put a release candidate in front
+  # of everyone who pins the major tag. The Action runs from this repository,
+  # not from npm, so it does not wait for the npm approval.
+  move-major-tag:
+    needs: stage-npm
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Point the major tag at this release
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            *-*) echo "::notice::$TAG is a prerelease, so the major tags are left alone"; exit 0 ;;
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::notice::$TAG is not vMAJOR.MINOR.PATCH, so the major tags are left alone"; exit 0 ;;
+          esac
+          MAJOR="${TAG%%.*}"          # v1.2.3 -> v1
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$MAJOR" "$TAG"^{}
+          git push origin -f "refs/tags/$MAJOR"
+          echo "::notice::$MAJOR now points at $TAG"

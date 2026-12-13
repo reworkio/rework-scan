@@ -1,0 +1,89 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      # A failure on one Node version should not hide whether the others pass.
+      fail-fast: false
+      matrix:
+        # The oldest version package.json's engines field allows, and the two
+        # after it.
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          # No dependencies, so nothing to cache.
+          package-manager-cache: false
+
+      # node --test: Node's built-in test runner, so there is nothing to
+      # install first. test:ci also fails when fewer tests ran than the
+      # package has, because node --test passes when it finds none.
+      - run: npm run test:ci
+
+  action-metadata:
+    name: action.yml has what the Marketplace needs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: action.yml is valid YAML with the required fields
+        run: |
+          python3 - <<'PY'
+          import yaml
+          a = yaml.safe_load(open('action.yml'))
+          # The GitHub Marketplace refuses a listing without all four, and
+          # says so only when a release is published, so they are checked
+          # on every change instead.
+          for field in ('name', 'description', 'runs', 'branding'):
+              assert a.get(field), f'action.yml is missing {field}'
+          assert a['branding'].get('icon') and a['branding'].get('color'), \
+              'branding needs both icon and color'
+          # The Marketplace requires a description shorter than 125
+          # characters.
+          n = len(a['description'])
+          assert n < 125, \
+              f'description is {n} chars; Marketplace requires fewer than 125'
+          print(f'description: {n}/124 chars')
+
+          # Descriptions are shown as written, on the Marketplace listing and
+          # in editor tooltips, and never evaluated, so an expression in one
+          # reaches the reader as raw template syntax. The marker is built
+          # from two parts: GitHub reads it anywhere in a run script,
+          # comments included, as the start of an expression.
+          marker = '$' + '{{'
+          def descriptions(node, path='action.yml'):
+              if isinstance(node, dict):
+                  for k, v in node.items():
+                      if k == 'description' and isinstance(v, str):
+                          yield path, v
+                      else:
+                          yield from descriptions(v, f'{path}.{k}')
+          for where, text in descriptions(a):
+              assert marker not in text, \
+                  f'{where} has an expression in prose: {text.strip()[:70]}'
+          print('no expressions in any description')
+
+          # A JavaScript action: GitHub runs the file runs.main names, on the
+          # Node version runs.using names.
+          using = a['runs'].get('using')
+          assert using == 'node24', f'runs.using is {using!r}, expected node24'
+          assert a['runs'].get('main'), 'runs.main is not set'
+          print('action.yml OK:', a['name'])
+          PY

@@ -1,0 +1,47 @@
+{
+  "name": "@reworkio/rework-scan",
+  "version": "0.1.0",
+  "mcpName": "io.github.reworkio/rework-scan",
+  "description": "Find API keys and other secrets in n8n, Make and Zapier workflow exports before you share them.",
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": {
+    "rework-scan": "src/cli.js"
+  },
+  "main": "src/index.js",
+  "files": [
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "test:ci": "node scripts/run-tests.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/reworkio/rework-scan.git"
+  },
+  "homepage": "https://github.com/reworkio/rework-scan#readme",
+  "bugs": {
+    "url": "https://github.com/reworkio/rework-scan/issues"
+  },
+  "keywords": [
+    "secrets",
+    "secret-scanning",
+    "api-keys",
+    "credentials",
+    "n8n",
+    "make.com",
+    "zapier",
+    "workflow",
+    "automation",
+    "sarif",
+    "mcp"
+  ]
+}

@@ -1,0 +1,6 @@
+- id: rework-scan
+  name: rework-scan
+  description: Find secrets in workflow exports and other JSON files before they are committed.
+  entry: rework-scan
+  language: node
+  files: '\.json$'
