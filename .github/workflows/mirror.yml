@@ -35,9 +35,14 @@ jobs:
           GITLAB_NAMESPACE: ${{ vars.GITLAB_MIRROR_NAMESPACE }}
           BITBUCKET_TOKEN: ${{ secrets.BITBUCKET_MIRROR_TOKEN }}
           BITBUCKET_WORKSPACE: ${{ vars.BITBUCKET_MIRROR_WORKSPACE }}
-          BITBUCKET_EMAIL: ${{ vars.BITBUCKET_MIRROR_EMAIL }}
+          BITBUCKET_EMAIL: ${{ secrets.BITBUCKET_MIRROR_EMAIL }}
         run: |
           set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          # Prints the HTTP status on its last line, so a refusal can be named.
+          call() { curl -s -w '\n%{http_code}' "$@"; }
+          status() { printf '%s' "${1##*$'\n'}"; }
+          body() { printf '%s' "${1%$'\n'*}"; }
           slug=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
           if [ "$HOST" = gitlab ]; then
             user="$GITLAB_USERNAME"; token="$GITLAB_TOKEN"; ns="$GITLAB_NAMESPACE"; extra="x"
@@ -53,25 +58,37 @@ jobs:
 
           if [ "$HOST" = gitlab ]; then
             enc() { printf '%s' "$1" | jq -sRr @uri; }
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $token" \
-              "https://gitlab.com/api/v4/projects/$(enc "$GITLAB_NAMESPACE/$slug")")
-            if [ "$code" = 404 ]; then
-              nsid=$(curl -sf -H "PRIVATE-TOKEN: $token" \
-                "https://gitlab.com/api/v4/namespaces/$(enc "$GITLAB_NAMESPACE")" | jq -r .id)
-              curl -sf -X POST -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/projects" \
-                --data-urlencode "path=$slug" --data-urlencode "name=$REPO" \
-                --data-urlencode "namespace_id=$nsid" --data-urlencode "visibility=public" >/dev/null
-              echo "Created gitlab.com/$GITLAB_NAMESPACE/$slug (public)"
-            fi
+            r=$(call -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/projects/$(enc "$GITLAB_NAMESPACE/$slug")")
+            case "$(status "$r")" in
+              200) ;;
+              404)
+                r=$(call -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/namespaces/$(enc "$GITLAB_NAMESPACE")")
+                [ "$(status "$r")" = 200 ] || fail "GitLab answered $(status "$r") for the namespace $GITLAB_NAMESPACE. GITLAB_MIRROR_NAMESPACE must be the path in the group's address (gitlab.com/<path>), and the token's account must be a member of it."
+                nsid=$(body "$r" | jq -r .id)
+                r=$(call -X POST -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/projects" \
+                  --data-urlencode "path=$slug" --data-urlencode "name=$REPO" \
+                  --data-urlencode "namespace_id=$nsid" --data-urlencode "visibility=public")
+                [ "$(status "$r")" = 201 ] || fail "GitLab answered $(status "$r") when creating $GITLAB_NAMESPACE/$slug: $(body "$r" | head -c 300)"
+                echo "Created gitlab.com/$GITLAB_NAMESPACE/$slug (public)" ;;
+              401|403) fail "GitLab answered $(status "$r"): the token is wrong, expired, or lacks the api scope." ;;
+              *) fail "GitLab answered $(status "$r") when checking for $GITLAB_NAMESPACE/$slug." ;;
+            esac
           else
-            code=$(curl -s -o /dev/null -w '%{http_code}' -u "$BITBUCKET_EMAIL:$token" \
-              "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$slug")
-            if [ "$code" = 404 ]; then
-              curl -sf -X POST -u "$BITBUCKET_EMAIL:$token" -H 'Content-Type: application/json' \
-                -d '{"scm":"git","is_private":false}' \
-                "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$slug" >/dev/null
-              echo "Created bitbucket.org/$BITBUCKET_WORKSPACE/$slug (public)"
-            fi
+            api="https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$slug"
+            r=$(call -u "$BITBUCKET_EMAIL:$token" "$api")
+            case "$(status "$r")" in
+              200) ;;
+              404)
+                r=$(call -X POST -u "$BITBUCKET_EMAIL:$token" -H 'Content-Type: application/json' \
+                  -d '{"scm":"git","is_private":false}' "$api")
+                case "$(status "$r")" in
+                  200|201) echo "Created bitbucket.org/$BITBUCKET_WORKSPACE/$slug (public)" ;;
+                  *) fail "Bitbucket answered $(status "$r") when creating $BITBUCKET_WORKSPACE/$slug: $(body "$r" | head -c 300)" ;;
+                esac ;;
+              401) fail "Bitbucket answered 401: the email and token are not one Atlassian account, or the token has expired." ;;
+              403) fail "Bitbucket answered 403: the token's account cannot reach the $BITBUCKET_WORKSPACE workspace, or the token lacks a repository scope." ;;
+              *) fail "Bitbucket answered $(status "$r") when checking for $BITBUCKET_WORKSPACE/$slug." ;;
+            esac
           fi
 
           auth=$(printf '%s:%s' "$user" "$token" | base64 -w0)
