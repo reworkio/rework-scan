@@ -1,0 +1,82 @@
+name: Mirror to GitLab and Bitbucket
+
+# Copies every branch and tag of this repository to GitLab and Bitbucket
+# after each push. GitHub stays the main home: issues and pull requests are
+# handled here, and the copies only follow it. A copy that does not exist
+# yet is created, public, on the first run.
+on:
+  push:
+  delete:
+  workflow_dispatch:
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [gitlab, bitbucket]
+    steps:
+      - name: Create the copy if it is missing, then push branches and tags
+        env:
+          HOST: ${{ matrix.host }}
+          REPO: ${{ github.event.repository.name }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}.git
+          GITLAB_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+          GITLAB_USERNAME: ${{ vars.GITLAB_MIRROR_USERNAME }}
+          GITLAB_NAMESPACE: ${{ vars.GITLAB_MIRROR_NAMESPACE }}
+          BITBUCKET_TOKEN: ${{ secrets.BITBUCKET_MIRROR_TOKEN }}
+          BITBUCKET_WORKSPACE: ${{ vars.BITBUCKET_MIRROR_WORKSPACE }}
+          BITBUCKET_EMAIL: ${{ vars.BITBUCKET_MIRROR_EMAIL }}
+        run: |
+          set -euo pipefail
+          slug=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+          if [ "$HOST" = gitlab ]; then
+            user="$GITLAB_USERNAME"; token="$GITLAB_TOKEN"; ns="$GITLAB_NAMESPACE"; extra="x"
+            url="https://gitlab.com/$GITLAB_NAMESPACE/$slug.git"
+          else
+            user="x-bitbucket-api-token-auth"; token="$BITBUCKET_TOKEN"; ns="$BITBUCKET_WORKSPACE"; extra="$BITBUCKET_EMAIL"
+            url="https://bitbucket.org/$BITBUCKET_WORKSPACE/$slug.git"
+          fi
+          if [ -z "$token" ] || [ -z "$user" ] || [ -z "$ns" ] || [ -z "$extra" ]; then
+            echo "::notice::The $HOST mirror is not set up yet (token or name missing). Skipped."
+            exit 0
+          fi
+
+          if [ "$HOST" = gitlab ]; then
+            enc() { printf '%s' "$1" | jq -sRr @uri; }
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "PRIVATE-TOKEN: $token" \
+              "https://gitlab.com/api/v4/projects/$(enc "$GITLAB_NAMESPACE/$slug")")
+            if [ "$code" = 404 ]; then
+              nsid=$(curl -sf -H "PRIVATE-TOKEN: $token" \
+                "https://gitlab.com/api/v4/namespaces/$(enc "$GITLAB_NAMESPACE")" | jq -r .id)
+              curl -sf -X POST -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/projects" \
+                --data-urlencode "path=$slug" --data-urlencode "name=$REPO" \
+                --data-urlencode "namespace_id=$nsid" --data-urlencode "visibility=public" >/dev/null
+              echo "Created gitlab.com/$GITLAB_NAMESPACE/$slug (public)"
+            fi
+          else
+            code=$(curl -s -o /dev/null -w '%{http_code}' -u "$BITBUCKET_EMAIL:$token" \
+              "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$slug")
+            if [ "$code" = 404 ]; then
+              curl -sf -X POST -u "$BITBUCKET_EMAIL:$token" -H 'Content-Type: application/json' \
+                -d '{"scm":"git","is_private":false}' \
+                "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$slug" >/dev/null
+              echo "Created bitbucket.org/$BITBUCKET_WORKSPACE/$slug (public)"
+            fi
+          fi
+
+          auth=$(printf '%s:%s' "$user" "$token" | base64 -w0)
+          echo "::add-mask::$auth"
+          git clone --bare --quiet "$SOURCE" src.git
+          cd src.git
+          git -c http.extraHeader="Authorization: Basic $auth" push --prune "$url" \
+            '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
