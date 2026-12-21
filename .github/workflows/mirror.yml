@@ -1,0 +1,106 @@
+name: Mirror to GitLab and Bitbucket
+
+# Copies every branch and tag of this repository to GitLab and Bitbucket
+# after each push. GitHub stays the main home: issues and pull requests are
+# handled here, and the copies only follow it. A copy that does not exist
+# yet is created, public, on the first run.
+on:
+  push:
+  delete:
+  workflow_dispatch:
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [gitlab, bitbucket]
+    steps:
+      - name: Create the copy if it is missing, then push branches and tags
+        env:
+          HOST: ${{ matrix.host }}
+          REPO: ${{ github.event.repository.name }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}.git
+          GITLAB_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+          GITLAB_USERNAME: ${{ vars.GITLAB_MIRROR_USERNAME }}
+          GITLAB_NAMESPACE: ${{ vars.GITLAB_MIRROR_NAMESPACE }}
+          BITBUCKET_TOKEN: ${{ secrets.BITBUCKET_MIRROR_TOKEN }}
+          BITBUCKET_WORKSPACE: ${{ vars.BITBUCKET_MIRROR_WORKSPACE }}
+          BITBUCKET_EMAIL: ${{ secrets.BITBUCKET_MIRROR_EMAIL }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          # Prints the HTTP status on its last line, so a refusal can be named.
+          call() { curl -s -w '\n%{http_code}' "$@"; }
+          status() { printf '%s' "${1##*$'\n'}"; }
+          body() { printf '%s' "${1%$'\n'*}"; }
+          slug=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+          if [ "$HOST" = gitlab ]; then
+            user="$GITLAB_USERNAME"; token="$GITLAB_TOKEN"; ns="$GITLAB_NAMESPACE"; extra="x"
+            url="https://gitlab.com/$GITLAB_NAMESPACE/$slug.git"
+          else
+            user="x-bitbucket-api-token-auth"; token="$BITBUCKET_TOKEN"; ns="$BITBUCKET_WORKSPACE"; extra="$BITBUCKET_EMAIL"
+            url="https://bitbucket.org/$BITBUCKET_WORKSPACE/$slug.git"
+          fi
+          if [ -z "$token" ] || [ -z "$user" ] || [ -z "$ns" ] || [ -z "$extra" ]; then
+            echo "::notice::The $HOST mirror is not set up yet (token or name missing). Skipped."
+            exit 0
+          fi
+
+          if [ "$HOST" = gitlab ]; then
+            enc() { printf '%s' "$1" | jq -sRr @uri; }
+            # -L: GitLab answers 301 when the project lives at another spelling of
+            # the path (or was renamed); follow it, then push to where it points.
+            r=$(call -L -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/projects/$(enc "$GITLAB_NAMESPACE/$slug")")
+            case "$(status "$r")" in
+              200)
+                canon=$(body "$r" | jq -r '.path_with_namespace // empty')
+                if [ -n "$canon" ] && [ "$canon" != "$GITLAB_NAMESPACE/$slug" ]; then
+                  echo "GitLab keeps this copy at $canon; pushing there."
+                  url="https://gitlab.com/$canon.git"
+                fi ;;
+              404)
+                r=$(call -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/namespaces/$(enc "$GITLAB_NAMESPACE")")
+                [ "$(status "$r")" = 200 ] || fail "GitLab answered $(status "$r") for the namespace $GITLAB_NAMESPACE. GITLAB_MIRROR_NAMESPACE must be the path in the group's address (gitlab.com/<path>), and the token's account must be a member of it."
+                nsid=$(body "$r" | jq -r .id)
+                r=$(call -X POST -H "PRIVATE-TOKEN: $token" "https://gitlab.com/api/v4/projects" \
+                  --data-urlencode "path=$slug" --data-urlencode "name=$REPO" \
+                  --data-urlencode "namespace_id=$nsid" --data-urlencode "visibility=public")
+                [ "$(status "$r")" = 201 ] || fail "GitLab answered $(status "$r") when creating $GITLAB_NAMESPACE/$slug: $(body "$r" | head -c 300)"
+                echo "Created gitlab.com/$GITLAB_NAMESPACE/$slug (public)" ;;
+              401|403) fail "GitLab answered $(status "$r"): the token is wrong, expired, or lacks the api scope." ;;
+              *) fail "GitLab answered $(status "$r") when checking for $GITLAB_NAMESPACE/$slug." ;;
+            esac
+          else
+            api="https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$slug"
+            r=$(call -u "$BITBUCKET_EMAIL:$token" "$api")
+            case "$(status "$r")" in
+              200) ;;
+              404)
+                r=$(call -X POST -u "$BITBUCKET_EMAIL:$token" -H 'Content-Type: application/json' \
+                  -d '{"scm":"git","is_private":false}' "$api")
+                case "$(status "$r")" in
+                  200|201) echo "Created bitbucket.org/$BITBUCKET_WORKSPACE/$slug (public)" ;;
+                  *) fail "Bitbucket answered $(status "$r") when creating $BITBUCKET_WORKSPACE/$slug: $(body "$r" | head -c 300)" ;;
+                esac ;;
+              401) fail "Bitbucket answered 401: the email and token are not one Atlassian account, or the token has expired." ;;
+              403) fail "Bitbucket answered 403: the token's account cannot reach the $BITBUCKET_WORKSPACE workspace, or the token lacks a repository scope." ;;
+              *) fail "Bitbucket answered $(status "$r") when checking for $BITBUCKET_WORKSPACE/$slug." ;;
+            esac
+          fi
+
+          auth=$(printf '%s:%s' "$user" "$token" | base64 -w0)
+          echo "::add-mask::$auth"
+          git clone --bare --quiet "$SOURCE" src.git
+          cd src.git
+          git -c http.extraHeader="Authorization: Basic $auth" push --prune "$url" \
+            '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
